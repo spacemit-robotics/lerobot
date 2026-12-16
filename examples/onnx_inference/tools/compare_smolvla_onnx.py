@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Compare SmolVLA fp32 and fp16_surgeried 4-model ONNX outputs."""
+"""Compare SmolVLA FP32 outputs with FP16 or K3-optimized ONNX outputs."""
 
 from __future__ import annotations
 
@@ -12,6 +12,11 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
+
+if __package__:
+    from .prepare_smolvla_k3 import runtime_fields
+else:
+    from prepare_smolvla_k3 import runtime_fields
 
 try:
     import spacemit_ort  # noqa: F401  # Registers SpaceMITExecutionProvider.
@@ -120,6 +125,10 @@ def _make_sessions(
 ) -> dict[str, ort.InferenceSession]:
     providers, provider_options = _providers(use_ep, args.ep_threads, args.ep_affinity, spacemit_ep_library)
     opts = ort.SessionOptions()
+    if not use_ep:
+        # Eight sessions share the host during a full-model comparison.
+        opts.intra_op_num_threads = min(4, args.ep_threads)
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     sessions = {}
     for name in MODEL_NAMES:
@@ -177,6 +186,45 @@ def _cast(session: ort.InferenceSession, input_index: int, value: np.ndarray) ->
     return value.astype(target, copy=False)
 
 
+def _comparison_prompts(
+    rng: np.random.Generator, fp32_width: int, fp16_width: int, runtime: Path
+) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    """Use the same valid tokens for both models, padding only the longer input."""
+    if fp32_width == fp16_width:
+        tokens = rng.integers(0, 1000, size=(1, fp32_width), dtype=np.int64)
+        prompt = (tokens, np.ones_like(tokens))
+        return prompt, prompt
+
+    if not 0 < fp16_width < fp32_width:
+        raise ValueError("Expected a shorter prompt for the optimized model")
+    fields = runtime_fields(runtime.read_text(encoding="utf-8").splitlines())
+    tokens = np.asarray([fields["lang_tokens"]], dtype=np.int64)
+    masks = np.asarray([fields["lang_masks"]], dtype=np.int64)
+    if tokens.shape != (1, fp16_width) or masks.shape != tokens.shape or not np.all(masks == 1):
+        raise ValueError(f"{runtime}: expected {fp16_width} active prompt tokens")
+    padding = ((0, 0), (0, fp32_width - fp16_width))
+    # The published FP32 tokenizer pads with token ID 2 and masks those positions.
+    reference = (np.pad(tokens, padding, constant_values=2), np.pad(masks, padding))
+    return reference, (tokens, masks)
+
+
+def _image_embeddings(
+    vision: ort.InferenceSession, connector: ort.InferenceSession, images: np.ndarray
+) -> np.ndarray:
+    def encode(batch: np.ndarray) -> np.ndarray:
+        hidden = vision.run(None, {vision.get_inputs()[0].name: _cast(vision, 0, batch)})[0]
+        return connector.run(None, {connector.get_inputs()[0].name: _cast(connector, 0, hidden)})[0]
+
+    batch_size = vision.get_inputs()[0].shape[0]
+    if isinstance(batch_size, int) and batch_size > 1:
+        if images.shape[:2] != (1, batch_size):
+            raise ValueError(f"Optimized vision encoder expects {batch_size} cameras")
+        # Flatten the camera and token dimensions in the original camera order.
+        embeddings = encode(images[0])
+        return embeddings.reshape(1, -1, embeddings.shape[-1])
+    return np.concatenate([encode(images[:, i]) for i in range(images.shape[1])], axis=1)
+
+
 def run_pipeline(
     sessions: dict[str, ort.InferenceSession],
     images: np.ndarray,
@@ -186,18 +234,8 @@ def run_pipeline(
     noise: np.ndarray,
     denoise_steps: int,
 ) -> np.ndarray:
-    image_embs = []
-    vision = sessions["vision_encoder"]
-    connector = sessions["connector"]
-    for camera_index in range(images.shape[1]):
-        image = _cast(vision, 0, images[:, camera_index])
-        hidden = vision.run(None, {vision.get_inputs()[0].name: image})[0]
-        image_embs.append(
-            connector.run(None, {connector.get_inputs()[0].name: _cast(connector, 0, hidden)})[0]
-        )
-
+    image_embs_np = _image_embeddings(sessions["vision_encoder"], sessions["connector"], images)
     prefill = sessions["prefill_lm"]
-    image_embs_np = np.concatenate(image_embs, axis=1)
     prefill_outputs = prefill.run(
         None,
         {
@@ -234,7 +272,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fp32-dir", type=Path, required=True, help="Reference fp32 4-model ONNX directory")
     parser.add_argument(
-        "--fp16-dir", type=Path, required=True, help="Candidate fp16_surgeried ONNX directory"
+        "--fp16-dir", type=Path, required=True, help="Candidate FP16 or K3-optimized ONNX directory"
     )
     parser.set_defaults(use_spacemit_ep=True)
     parser.add_argument(
@@ -256,7 +294,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-cameras", type=int, default=None, help="Override model camera count")
     parser.add_argument("--save-fp32", type=Path, default=None)
     parser.add_argument("--save-fp16", type=Path, default=None)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.denoise_steps <= 0:
+        parser.error("--denoise-steps must be positive")
+    return args
 
 
 def main() -> None:
@@ -270,17 +311,17 @@ def main() -> None:
 
     rng = np.random.default_rng(args.seed)
     images = rng.normal(size=(1, num_cameras, 3, 512, 512)).astype(np.float32)
-    lang_tokens = rng.integers(0, 1000, size=(1, 48), dtype=np.int64)
-    lang_masks = np.ones((1, 48), dtype=np.int64)
+    fp32_prompt, fp16_prompt = _comparison_prompts(
+        rng,
+        fp32_sessions["prefill_lm"].get_inputs()[1].shape[1],
+        fp16_sessions["prefill_lm"].get_inputs()[1].shape[1],
+        args.fp16_dir / "runtime.txt",
+    )
     state = rng.normal(size=(1, 32)).astype(np.float32)
     noise = rng.normal(size=(1, 50, 32)).astype(np.float32)
 
-    fp32_actions = run_pipeline(
-        fp32_sessions, images, lang_tokens, lang_masks, state, noise, args.denoise_steps
-    )
-    fp16_actions = run_pipeline(
-        fp16_sessions, images, lang_tokens, lang_masks, state, noise, args.denoise_steps
-    )
+    fp32_actions = run_pipeline(fp32_sessions, images, *fp32_prompt, state, noise, args.denoise_steps)
+    fp16_actions = run_pipeline(fp16_sessions, images, *fp16_prompt, state, noise, args.denoise_steps)
     if args.save_fp32 is not None:
         args.save_fp32.parent.mkdir(parents=True, exist_ok=True)
         np.save(args.save_fp32, fp32_actions)
@@ -298,7 +339,11 @@ def main() -> None:
         f"max={float(np.max(diff)):.8g} mean={float(np.mean(diff)):.8g} "
         f"p95={float(np.percentile(diff, 95)):.8g} p99={float(np.percentile(diff, 99)):.8g}"
     )
-    print(f"finite fp32={bool(np.isfinite(fp32_actions).all())} fp16={bool(np.isfinite(fp16_actions).all())}")
+    fp32_finite = bool(np.isfinite(fp32_actions).all())
+    fp16_finite = bool(np.isfinite(fp16_actions).all())
+    print(f"finite fp32={fp32_finite} fp16={fp16_finite}")
+    if not fp32_finite or not fp16_finite:
+        raise SystemExit("Non-finite model output")
 
 
 if __name__ == "__main__":

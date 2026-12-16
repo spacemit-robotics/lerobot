@@ -94,13 +94,12 @@ pip install -r requirements-smolvla.txt
 
 ```bash
 ls -l models/onnx/smolvla-fp32/
-ls -l models/onnx/smolvla-fp16-surgeried/
 ls -l models/pytorch/smolvla/checkpoints/100000/pretrained_model
 ```
 
 ### 使用建议
 
-python 运行 SmolVLA 时推荐使用 fp32 模型，并通过系统 `spacemit_ort` 包注册 spacemit ep。FP16 图修复版依赖补丁版 spacemit ort sdk 才能保证数值正确；python 进程中延迟加载补丁版 `libspacemit_ep.so` 可能触发 static TLS 或 onnxruntime wheel 兼容问题，因此 fp16 部署建议使用 [c++ pipeline](../cpp/README.md#smolvla-pipeline)。
+Python 入口使用 FP32 模型。双相机 FP16 优化模型使用 [K3 C++ 入口](../cpp/README.md#smolvla-pipeline) 和系统提供的 SpacemiT ONNX Runtime。
 
 ### benchmark
 

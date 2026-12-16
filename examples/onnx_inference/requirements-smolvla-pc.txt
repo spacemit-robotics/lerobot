@@ -16,4 +16,4 @@ onnx>=1.16.0,<2.0.0
 onnxruntime>=1.16.0,<2.0.0
 safetensors>=0.4.3,<1.0.0
 transformers
-xslim
+xslim==2.1.0
