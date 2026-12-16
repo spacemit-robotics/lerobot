@@ -1,8 +1,4 @@
-// SmolVLA 4-model ONNX C++ real-robot test entry for SO-101.
-//
-// This is the hardware twin of smolvla_benchmark.cpp: it runs
-// vision_encoder -> connector -> prefill_lm -> denoise_step and streams the
-// unnormalized first 6 action dimensions to an SO-101 follower arm.
+// SmolVLA four-model ONNX inference for offline inputs and SO-101.
 
 #include <algorithm>
 #include <chrono>
@@ -13,14 +9,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -50,6 +49,7 @@ using std::function;
 using std::ifstream;
 using std::invalid_argument;
 using std::istringstream;
+using std::isfinite;
 using std::make_unique;
 using std::map;
 using std::max;
@@ -197,7 +197,7 @@ vector<int64_t> parse_i64s(istringstream& ss) {
     return v;
 }
 
-RuntimeMeta parse_runtime_meta(const string& path) {
+RuntimeMeta parse_runtime_meta(const string& path, bool use_motors) {
     ifstream f(path);
     if (!f) throw runtime_error("cannot open runtime metadata: " + path);
     RuntimeMeta m;
@@ -235,26 +235,57 @@ RuntimeMeta parse_runtime_meta(const string& path) {
         else if (key == "action_std") m.action_std = ParseFloats(ss);
         else if (key == "lang_tokens") m.lang_tokens = parse_i64s(ss);
         else if (key == "lang_masks") m.lang_masks = parse_i64s(ss);
-        else if (key == "calib") {
+        else if (key == "calib" && use_motors) {
             MotorCalib c;
             ss >> c.name;
             string tok;
+            std::set<string> fields;
             while (ss >> tok) {
+                if (!fields.insert(tok).second) throw runtime_error("duplicate calibration field: " + tok);
                 if (tok == "id") ss >> c.id;
                 else if (tok == "drive_mode") ss >> c.drive_mode;
                 else if (tok == "range_min") ss >> c.range_min;
                 else if (tok == "range_max") ss >> c.range_max;
                 else if (tok == "norm_mode") ss >> c.norm_mode;
+                else throw runtime_error("unknown calibration field: " + tok);
+                if (!ss) throw runtime_error("invalid calibration field: " + tok);
             }
-            calib_by_name[c.name] = c;
+            if (fields.size() != 5 || !calib_by_name.emplace(c.name, c).second) {
+                throw runtime_error("incomplete or duplicate calibration for " + c.name);
+            }
         }
     }
-    for (const auto& motor : m.motor_order) {
-        auto it = calib_by_name.find(motor);
-        if (it != calib_by_name.end()) m.calib.push_back(it->second);
+    if (use_motors) {
+        const vector<string> order = {
+            "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"};
+        if (m.motor_order != order || m.state_dim != 6 || m.action_dim != 6) {
+            throw runtime_error("invalid SO-101 motor order or action dimensions");
+        }
+        if (calib_by_name.size() != order.size()) {
+            throw runtime_error("Missing motor calibration in " + path +
+                ". Use tools/prepare_smolvla_k3.py --published --calibration <follower.json> "
+                "or tools/export_smolvla_runtime.py --calibration for a custom model.");
+        }
+        for (const auto& name : order) {
+            auto it = calib_by_name.find(name);
+            if (it == calib_by_name.end()) throw runtime_error("missing calibration for " + name);
+            const auto& c = it->second;
+            if (c.id != static_cast<int>(m.calib.size()) + 1 ||
+                (c.drive_mode != 0 && c.drive_mode != 1) ||
+                c.range_min < 0 || c.range_min >= c.range_max || c.range_max > kMaxStep ||
+                c.norm_mode != (name == "gripper" ? "RANGE_0_100" : "DEGREES")) {
+                throw runtime_error("invalid SO-101 calibration for " + name);
+            }
+            m.calib.push_back(c);
+        }
     }
-    if (static_cast<int>(m.state_mean.size()) != m.state_dim ||
+    if (m.resize_w <= 0 || m.resize_h <= 0 || m.state_dim <= 0 || m.action_dim <= 0 ||
+        m.state_dim > m.max_state_dim || m.action_dim > m.max_action_dim ||
+        m.chunk_size <= 0 || m.n_action_steps <= 0 || m.tokenizer_max_length <= 0 ||
+        static_cast<int>(m.state_mean.size()) != m.state_dim ||
+        static_cast<int>(m.state_std.size()) != m.state_dim ||
         static_cast<int>(m.action_mean.size()) != m.action_dim ||
+        static_cast<int>(m.action_std.size()) != m.action_dim ||
         static_cast<int>(m.lang_tokens.size()) != m.tokenizer_max_length ||
         static_cast<int>(m.lang_masks.size()) != m.tokenizer_max_length) {
         throw runtime_error("runtime metadata is incomplete or inconsistent");
@@ -289,7 +320,11 @@ struct Args {
     int max_iters = 0;
     int denoise_steps = 10;
     int n_action_steps = 0;
-    int warmup = 0;
+    int warmup = -1;
+    bool offline = false;
+    string replay;
+    bool dump_actions = false;
+    bool velocity_correction = false;
     uint32_t seed = 0;
     bool use_spacemit_ep = true;
     bool prefill_ep = true;
@@ -315,7 +350,10 @@ struct Args {
 };
 
 string require_value(int& i, int argc, char* argv[], const string& flag) {
-    if (i + 1 >= argc) throw invalid_argument(flag + " requires a value");
+    if (i + 1 >= argc || std::strncmp(argv[i + 1], "--", 2) == 0 ||
+        (argv[i + 1][0] == '\0' && flag != "--ep-affinity")) {
+        throw invalid_argument(flag + " requires a value");
+    }
     return argv[++i];
 }
 
@@ -333,6 +371,10 @@ void print_usage(const char* prog) {
         << "  --seed N              Denoise noise seed shared with the Python runner (default 0)\n"
         << "  --warmup N            Synthetic warmup chunks before hardware loop\n"
         << "  --warmup-only         Run synthetic warmup and exit before hardware loop\n"
+        << "  --offline             Benchmark without hardware (default: 1 warmup, 3 iterations)\n"
+        << "  --replay FILE         Offline replay of image/state records (default: all records)\n"
+        << "  --dump-actions        Print each complete action chunk in offline mode\n"
+        << "  --velocity-correction Use previous velocity for offline 2/3/5-step runs\n"
         << "  --use-spacemit-ep     Enable SpaceMIT EP (default)\n"
         << "  --cpu                 CPU only\n"
         << "  --prefill-ep          Run prefill on EP (default with --use-spacemit-ep)\n"
@@ -346,7 +388,7 @@ void print_usage(const char* prog) {
         << "  --ep-affinity LIST    SpaceMIT EP affinity\n"
         << "  --global-ep-pool      Use one global shared SpaceMIT EP thread pool\n"
         << "  --per-camera-vision   Run vision/connector once per camera like the Python evaluator\n"
-        << "  --dry-run             Compute actions but do not command motors\n"
+        << "  --dry-run             Read motor positions without changing mode, torque or targets\n"
         << "  --no-motors           Do not open motors; use zero normalized state for diagnostics\n"
         << "  --cpu-shadow-correct  Run all requested EP sessions, then correct action with CPU shadow if EP diverges\n"
         << "  --shadow-action-tol X Max allowed unnormalized action diff before CPU correction (default 1)\n"
@@ -374,8 +416,19 @@ Args parse_args(int argc, char* argv[]) {
         else if (arg == "--max-iters") a.max_iters = stoi(require_value(i, argc, argv, arg));
         else if (arg == "--denoise-steps") a.denoise_steps = stoi(require_value(i, argc, argv, arg));
         else if (arg == "--n-action-steps") a.n_action_steps = stoi(require_value(i, argc, argv, arg));
-        else if (arg == "--warmup") a.warmup = stoi(require_value(i, argc, argv, arg));
+        else if (arg == "--warmup") {
+            a.warmup = stoi(require_value(i, argc, argv, arg));
+            if (a.warmup < 0) throw invalid_argument("--warmup must be non-negative");
+        }
         else if (arg == "--warmup-only") a.warmup_only = true;
+        else if (arg == "--offline") a.offline = true;
+        else if (arg == "--replay") {
+            a.offline = true;
+            a.replay = require_value(i, argc, argv, arg);
+            if (a.replay.empty()) throw invalid_argument("--replay requires a file");
+        }
+        else if (arg == "--dump-actions") a.dump_actions = true;
+        else if (arg == "--velocity-correction") a.velocity_correction = true;
         else if (arg == "--seed") a.seed = static_cast<uint32_t>(stoul(require_value(i, argc, argv, arg)));
         else if (arg == "--use-spacemit-ep" || arg == "-s") a.use_spacemit_ep = true;
         else if (arg == "--cpu") a.use_spacemit_ep = false;
@@ -404,6 +457,15 @@ Args parse_args(int argc, char* argv[]) {
         else throw invalid_argument("unknown arg: " + arg);
     }
     if (a.denoise_steps <= 0) throw invalid_argument("--denoise-steps must be positive");
+    if (a.warmup < 0) a.warmup = a.offline ? 1 : 0;
+    if (a.offline && (a.warmup_only || a.cpu_shadow_correct || a.max_iters < 0)) {
+        throw invalid_argument("offline inference requires non-negative iterations and no warmup-only or CPU shadow");
+    }
+    if (a.dump_actions && !a.offline) throw invalid_argument("--dump-actions requires offline inference");
+    if (a.velocity_correction && (!a.offline ||
+        (a.denoise_steps != 2 && a.denoise_steps != 3 && a.denoise_steps != 5))) {
+        throw invalid_argument("--velocity-correction requires offline inference with 2, 3 or 5 steps");
+    }
     if (a.n_action_steps < 0) throw invalid_argument("--n-action-steps must be positive");
     return a;
 }
@@ -463,7 +525,15 @@ public:
     SessionWrap(Ort::Env& env, const string& path, Ort::SessionOptions opts)
         : path_(path) {
         thread_ = thread([this, &env, o = move(opts)]() mutable {
-            session_ = make_unique<Ort::Session>(env, path_.c_str(), o);
+            try {
+                session_ = make_unique<Ort::Session>(env, path_.c_str(), o);
+            } catch (...) {
+                unique_lock<mutex> lk(mtx_);
+                error_ = std::current_exception();
+                ready_ = true;
+                ready_cv_.notify_one();
+                return;
+            }
             Ort::AllocatorWithDefaultOptions alloc;
             for (size_t i = 0; i < session_->GetInputCount(); ++i) {
                 input_names_.emplace_back(session_->GetInputNameAllocated(i, alloc).get());
@@ -491,9 +561,15 @@ public:
                     task = move(task_);
                     has_task_ = false;
                 }
-                task();
+                std::exception_ptr failure;
+                try {
+                    task();
+                } catch (...) {
+                    failure = std::current_exception();
+                }
                 {
                     unique_lock<mutex> lk(mtx_);
+                    error_ = failure;
                     done_ = true;
                 }
                 done_cv_.notify_one();
@@ -501,6 +577,10 @@ public:
         });
         unique_lock<mutex> lk(mtx_);
         ready_cv_.wait(lk, [this] { return ready_; });
+        if (error_) {
+            thread_.join();
+            std::rethrow_exception(error_);
+        }
     }
 
     ~SessionWrap() { stop(); }
@@ -533,11 +613,19 @@ public:
         work_cv_.notify_one();
         unique_lock<mutex> lk(mtx_);
         done_cv_.wait(lk, [this] { return done_; });
+        if (error_) std::rethrow_exception(error_);
         return outputs;
     }
 
     vector<int64_t> input_shape(size_t i) const { return input_shapes_.at(i); }
     vector<int64_t> output_shape(size_t i) const { return output_shapes_.at(i); }
+    ONNXTensorElementDataType input_type(size_t i) const {
+        return session_->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetElementType();
+    }
+    ONNXTensorElementDataType output_type(size_t i) const {
+        return session_->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetElementType();
+    }
+    size_t output_count() const { return output_shapes_.size(); }
 
 private:
     void stop() {
@@ -559,6 +647,7 @@ private:
     mutable mutex mtx_;
     condition_variable work_cv_, done_cv_, ready_cv_;
     function<void()> task_;
+    std::exception_ptr error_;
     bool has_task_ = false;
     bool done_ = false;
     bool stop_ = false;
@@ -580,13 +669,14 @@ bool actions_finite(const vector<float>& actions) {
     return true;
 }
 
-void print_tensor_stats(const string& name, const float* data, size_t n) {
+template <typename T>
+void print_tensor_stats(const string& name, const T* data, size_t n) {
     size_t bad = 0;
     double sum = 0.0;
     float min_v = INFINITY;
     float max_v = -INFINITY;
     for (size_t i = 0; i < n; ++i) {
-        float v = data[i];
+        float v = static_cast<float>(data[i]);
         if (!isfinite(v)) {
             ++bad;
             continue;
@@ -664,6 +754,10 @@ private:
     double spare_ = 0.0;
 };
 
+double elapsed_ms(steady_clock::time_point start) {
+    return duration_cast<microseconds>(steady_clock::now() - start).count() / 1000.0;
+}
+
 class SmolVLAPipeline {
 public:
     SmolVLAPipeline(const Args& args, const RuntimeMeta& meta)
@@ -706,9 +800,37 @@ public:
         if (args.per_camera_vision && vision_shape.at(0) > 1) {
             throw runtime_error("--per-camera-vision requires a dynamic or batch-1 vision input");
         }
+        kv_type_ = denoise_.input_type(3);
+        const bool supported_kv = kv_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+            kv_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+        if (!supported_kv || denoise_.input_type(4) != kv_type_ ||
+            (prefill_.output_count() != 3 && prefill_.output_count() != 33)) {
+            throw runtime_error("unsupported SmolVLA KV cache layout");
+        }
+        for (size_t i = 0; i + 1 < prefill_.output_count(); ++i) {
+            if (prefill_.output_type(i) != kv_type_ ||
+                (prefill_.output_count() == 33 && kv_type_ != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)) {
+                throw runtime_error("incompatible prefill and denoise KV types");
+            }
+        }
+        if (kv_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+            const auto lang = prefill_.input_shape(1);
+            const auto noise = denoise_.input_shape(0);
+            if (lang.at(1) != meta.tokenizer_max_length ||
+                !std::all_of(meta.lang_masks.begin(), meta.lang_masks.end(), [](int64_t x) { return x == 1; }) ||
+                camera_count_ != static_cast<int>(meta.image_keys.size()) || meta.empty_cameras != 0 ||
+                vision_shape.at(2) != meta.resize_h || vision_shape.at(3) != meta.resize_w ||
+                prefill_.input_shape(3).at(1) != meta.max_state_dim ||
+                noise.at(1) != meta.chunk_size || noise.at(2) != meta.max_action_dim ||
+                prefill_.output_shape(0) != denoise_.input_shape(3) ||
+                prefill_.output_shape(1) != denoise_.input_shape(4)) {
+                throw runtime_error("optimized model requires its matching graphs and runtime.txt");
+            }
+        }
         cout << "[smolvla] camera_count=" << camera_count_
             << " expected_image_tokens=" << expected_image_tokens_
             << " vision_mode=" << (batched_vision_ ? "batched" : "per-camera")
+            << " kv=" << (kv_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? "fp16" : "fp32")
             << " vision=" << (args.vision_ep && args.use_spacemit_ep ? "EP" : "CPU")
             << " connector=" << (args.connector_ep && args.use_spacemit_ep ? "EP" : "CPU")
             << " prefill=" << (args.prefill_ep && args.use_spacemit_ep ? "EP" : "CPU")
@@ -820,18 +942,26 @@ public:
         vector<int64_t> mask_shape;
         vector<int64_t> kv_shape;
         vector<float> stacked_keys, stacked_values;
-        float* past_keys = nullptr;
-        float* past_values = nullptr;
+        void* past_keys = nullptr;
+        void* past_values = nullptr;
         bool* prefix_masks = nullptr;
         if (pout.size() == 3) {
             kv_shape = shape_of(pout[0]);
             mask_shape = shape_of(pout[2]);
-            past_keys = pout[0].GetTensorMutableData<float>();
-            past_values = pout[1].GetTensorMutableData<float>();
+            if (kv_shape != shape_of(pout[1])) throw runtime_error("inconsistent KV shapes");
+            // Keep the owning prefill tensors alive until the last denoise step.
+            past_keys = pout[0].GetTensorMutableRawData();
+            past_values = pout[1].GetTensorMutableRawData();
             prefix_masks = pout[2].GetTensorMutableData<bool>();
             if (args_.debug_numerics) {
-                print_tensor_stats("prefill.past_keys", past_keys, numel(kv_shape));
-                print_tensor_stats("prefill.past_values", past_values, numel(kv_shape));
+                for (size_t i = 0; i < 2; ++i) {
+                    const string name = i ? "prefill.past_values" : "prefill.past_keys";
+                    if (kv_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                        print_tensor_stats(name, pout[i].GetTensorData<Ort::Float16_t>(), numel(kv_shape));
+                    } else {
+                        print_tensor_stats(name, pout[i].GetTensorData<float>(), numel(kv_shape));
+                    }
+                }
                 print_bool_stats("prefill.prefix_masks", prefix_masks, numel(mask_shape));
             }
         } else if (pout.size() == 33) {
@@ -862,8 +992,8 @@ public:
             prefix_masks = pout[32].GetTensorMutableData<bool>();
             if (args_.debug_numerics) {
                 print_bool_stats("prefill.prefix_masks", prefix_masks, numel(mask_shape));
-                print_tensor_stats("prefill.stacked_keys", past_keys, stacked_keys.size());
-                print_tensor_stats("prefill.stacked_values", past_values, stacked_values.size());
+                print_tensor_stats("prefill.stacked_keys", stacked_keys.data(), stacked_keys.size());
+                print_tensor_stats("prefill.stacked_values", stacked_values.data(), stacked_values.size());
             }
         } else {
             throw runtime_error("unsupported prefill output count: " + to_string(pout.size()));
@@ -877,6 +1007,10 @@ public:
         t0 = steady_clock::now();
         vector<int64_t> ts_shape = {1};
         const float dt = -1.0f / static_cast<float>(args_.denoise_steps);
+        const size_t kv_bytes = numel(kv_shape) *
+            (kv_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? sizeof(Ort::Float16_t) : sizeof(float));
+        vector<float> previous(args_.velocity_correction ? x_t.size() : 0);
+        const float beta = 0.5f * (1.0f - static_cast<float>(args_.denoise_steps) / 10.0f);
         for (int step = 0; step < args_.denoise_steps; ++step) {
             float ts = 1.0f + static_cast<float>(step) * dt;
             vector<Ort::Value> din;
@@ -886,16 +1020,24 @@ public:
                 mem_, &ts, 1, ts_shape.data(), ts_shape.size()));
             din.push_back(Ort::Value::CreateTensor<bool>(
                 mem_, prefix_masks, numel(mask_shape), mask_shape.data(), mask_shape.size()));
-            din.push_back(Ort::Value::CreateTensor<float>(
-                mem_, past_keys, numel(kv_shape), kv_shape.data(), kv_shape.size()));
-            din.push_back(Ort::Value::CreateTensor<float>(
-                mem_, past_values, numel(kv_shape), kv_shape.data(), kv_shape.size()));
+            for (void* cache : {past_keys, past_values}) {
+                din.push_back(Ort::Value::CreateTensor(
+                    mem_, cache, kv_bytes, kv_shape.data(), kv_shape.size(), kv_type_));
+            }
             auto denoise_outputs = denoise_.run(move(din));
             auto* v_t = denoise_outputs[0].GetTensorMutableData<float>();
             if (args_.debug_numerics) {
                 print_tensor_stats("denoise.v_t[" + to_string(step) + "]", v_t, x_t.size());
             }
-            for (size_t i = 0; i < x_t.size(); ++i) x_t[i] += dt * v_t[i];
+            if (args_.velocity_correction) {
+                for (size_t i = 0; i < x_t.size(); ++i) {
+                    const float delta = step ? beta * (v_t[i] - previous[i]) : 0.0f;
+                    x_t[i] += dt * (v_t[i] + delta);
+                    previous[i] = v_t[i];
+                }
+            } else {
+                for (size_t i = 0; i < x_t.size(); ++i) x_t[i] += dt * v_t[i];
+            }
             if (args_.debug_numerics) {
                 print_tensor_stats("denoise.x_t[" + to_string(step) + "]", x_t.data(), x_t.size());
             }
@@ -916,20 +1058,73 @@ public:
     }
 
 private:
-    static double elapsed_ms(steady_clock::time_point start) {
-        return duration_cast<microseconds>(steady_clock::now() - start).count() / 1000.0;
-    }
-
     const Args& args_;
     const RuntimeMeta& meta_;
     Ort::Env env_;
     Ort::MemoryInfo mem_;
     SessionWrap vision_, connector_, prefill_, denoise_;
+    ONNXTensorElementDataType kv_type_;
     PortableNormalRng rng_;
     int camera_count_ = 1;
     int64_t expected_image_tokens_ = 0;
     bool batched_vision_ = false;
 };
+
+// Replay records contain preprocessed NCHW images and a padded, normalized
+// state (float32). Reading and validation are outside the inference timer.
+int run_offline(const Args& args, const RuntimeMeta& meta, SmolVLAPipeline& pipe) {
+    vector<float> images(static_cast<size_t>(pipe.camera_count()) * 3 * meta.resize_h * meta.resize_w, -1.0f);
+    vector<float> state(meta.max_state_dim, 0.0f);
+    int iterations = args.max_iters;
+    ifstream replay;
+    if (!args.replay.empty()) {
+        replay.open(args.replay, std::ios::binary | std::ios::ate);
+        if (!replay) throw runtime_error("cannot open replay file: " + args.replay);
+        const std::streamoff bytes = replay.tellg();
+        const std::streamoff record = (images.size() + state.size()) * sizeof(float);
+        if (bytes <= 0 || bytes % record != 0 || bytes / record > std::numeric_limits<int>::max() ||
+            iterations > bytes / record) {
+            throw runtime_error("invalid replay size or insufficient records for --max-iters");
+        }
+        if (!iterations) iterations = static_cast<int>(bytes / record);
+    } else if (!iterations) {
+        iterations = 3;
+    }
+    double total_ms = 0;
+    for (int i = -args.warmup; i < iterations; ++i) {
+        if (g_stop) return 130;
+        if (replay.is_open()) {
+            if (i <= 0) replay.seekg(0);
+            replay.read(reinterpret_cast<char*>(images.data()), images.size() * sizeof(float));
+            replay.read(reinterpret_cast<char*>(state.data()), state.size() * sizeof(float));
+            if (!replay || !actions_finite(images) || !actions_finite(state)) {
+                throw runtime_error("invalid replay record");
+            }
+        }
+        const auto start = steady_clock::now();
+        const auto result = pipe.run(images, state);
+        if (g_stop) return 130;
+        const double ms = elapsed_ms(start);
+        if (!actions_finite(result.actions)) throw runtime_error("non-finite offline output");
+        cout << (i < 0 ? "[warmup " : "[iter ") << setw(3) << (i < 0 ? i + args.warmup : i)
+            << "] infer=" << fixed << setprecision(3) << ms << " ms  v=" << result.vision_ms
+            << " c=" << result.connector_ms << " pf=" << result.prefill_ms << " dn=" << result.denoise_ms
+            << "\n";
+        if (i < 0) continue;
+        total_ms += ms;
+        if (args.dump_actions) {
+            cout << "[actions] [" << std::defaultfloat << setprecision(std::numeric_limits<float>::max_digits10);
+            for (size_t j = 0; j < result.actions.size(); ++j) {
+                if (j) cout << ',';
+                cout << result.actions[j];
+            }
+            cout << "]\n";
+        }
+    }
+    cout << "[offline] samples=" << iterations << " mean_ms=" << fixed << setprecision(3)
+        << total_ms / iterations << " chunk=" << meta.chunk_size << "x" << meta.action_dim << "\n";
+    return 0;
+}
 
 #ifdef ACT_ROBOT_HW
 void preprocess_frame(const cv::Mat& bgr, vector<float>& out, size_t base, int resize_w, int resize_h) {
@@ -959,15 +1154,36 @@ void preprocess_frame(const cv::Mat& bgr, vector<float>& out, size_t base, int r
     }
 }
 
+// Opening the Feetech bus is sufficient for register reads. motor_init writes
+// the mode to EEPROM, and MOTOR_MODE_IDLE disables torque on the SO-101.
+struct RobotMotors {
+    explicit RobotMotors(int count) : devices(count, nullptr) {}
+    ~RobotMotors() { motor_free(devices.data(), devices.size()); }
+    RobotMotors(const RobotMotors&) = delete;
+    RobotMotors& operator=(const RobotMotors&) = delete;
+
+    vector<struct motor_dev*> devices;
+};
+
+int read_so101_position(struct motor_dev* motor, const string& name) {
+    // STS3215 present position, little-endian. The bulk state API does not
+    // report failed reads for this driver, so require a valid register reply.
+    constexpr uint8_t kPresentPosition = 56;
+    uint8_t data[2];
+    if (motor_get_paras(motor, &kPresentPosition, data, sizeof(data)) != 0) {
+        throw runtime_error("cannot read SO-101 position for " + name);
+    }
+    const int raw = data[0] | (data[1] << 8);
+    if (raw > kMaxStep) throw runtime_error("invalid SO-101 position for " + name);
+    return raw;
+}
+
 int run_robot(
     const Args& args,
     const RuntimeMeta& meta,
     SmolVLAPipeline& pipe,
     SmolVLAPipeline* cpu_shadow_pipe) {
-    if (!args.no_motors && static_cast<int>(meta.calib.size()) != meta.state_dim) {
-        cerr << "runtime metadata has no complete calibration; run export_smolvla_runtime.py with --calibration\n";
-        return 2;
-    }
+    if (g_stop) return 130;
     const int camera_count = pipe.camera_count();
     vector<string> camera_names;
     for (const auto& image_key : meta.image_keys) camera_names.push_back(image_key_to_camera_name(image_key));
@@ -1002,7 +1218,9 @@ int run_robot(
         cout << "[robot] camera " << camera_names.at(i) << " <- /dev/video" << it->second << "\n";
     }
 
-    vector<struct motor_dev*> motors(meta.state_dim, nullptr);
+    RobotMotors handles(args.no_motors ? 0 : meta.state_dim);
+    auto& motors = handles.devices;
+    const bool control_motors = !args.no_motors && !args.dry_run;
     if (!args.no_motors) {
         for (int i = 0; i < meta.state_dim; ++i) {
             motors[i] = motor_alloc_uart(
@@ -1013,7 +1231,8 @@ int run_robot(
                 return 2;
             }
         }
-        if (motor_init(motors.data(), meta.state_dim) != 0) {
+        if (g_stop) return 130;
+        if (control_motors && motor_init(motors.data(), meta.state_dim) != 0) {
             cerr << "motor_init failed\n";
             return 2;
         }
@@ -1035,21 +1254,28 @@ int run_robot(
     const int loop_limit = args.max_iters > 0 ? args.max_iters : static_cast<int>(args.fps * args.episode_time);
     const double period = args.fps > 0 ? 1.0 / args.fps : 0.0;
 
+    int status = 0;
     for (int iter = 0; iter < loop_limit && !g_stop; ++iter) {
         auto loop_start = steady_clock::now();
 
         fill(state_norm_padded.begin(), state_norm_padded.end(), 0.0f);
         if (!args.no_motors) {
             vector<struct motor_state> ms(meta.state_dim);
-            motor_get_states(motors.data(), ms.data(), meta.state_dim);
+            if (control_motors) motor_get_states(motors.data(), ms.data(), meta.state_dim);
             for (int i = 0; i < meta.state_dim; ++i) {
-                int raw = static_cast<int>(llround(static_cast<double>(ms[i].pos) / kTwoPi * kMaxStep));
-                raw = min(4095, max(0, raw));
+                int raw;
+                if (args.dry_run) {
+                    raw = read_so101_position(motors[i], meta.motor_order.at(i));
+                } else {
+                    raw = static_cast<int>(llround(static_cast<double>(ms[i].pos) / kTwoPi * kMaxStep));
+                    raw = min(4095, max(0, raw));
+                }
                 float state = static_cast<float>(raw_to_norm(meta.calib[i], raw));
                 state_norm_padded[i] = (state - meta.state_mean[i]) / (meta.state_std[i] + 1e-8f);
             }
         }
 
+        if (g_stop) break;
         if (args.infer_every_tick || q_head >= queue.size()) {
             fill(images.begin(), images.end(), -1.0f);
             for (int ci = 0; ci < physical_camera_count; ++ci) {
@@ -1057,6 +1283,7 @@ int run_robot(
                 caps[ci] >> frame;
                 if (frame.empty()) {
                     cerr << "empty frame from camera " << camera_names.at(ci) << "\n";
+                    if (args.dry_run) return 2;
                     continue;
                 }
                 preprocess_frame(
@@ -1076,6 +1303,12 @@ int run_robot(
                     result = move(cpu_result);
                     used_shadow = true;
                 }
+            }
+            if (g_stop) break;
+            if (!actions_finite(result.actions)) {
+                cerr << "non-finite action chunk\n";
+                status = 2;
+                break;
             }
             queue.clear();
             q_head = 0;
@@ -1102,19 +1335,7 @@ int run_robot(
         }
 
         const vector<float>& action = queue[q_head++];
-        bool valid_action = true;
-        for (int i = 0; i < meta.state_dim; ++i) {
-            if (!isfinite(action[i])) {
-                cerr << "non-finite action at joint " << i << "\n";
-                valid_action = false;
-                break;
-            }
-        }
-        if (!valid_action) {
-            g_stop = 1;
-            continue;
-        }
-        if (!args.dry_run && !args.no_motors) {
+        if (control_motors) {
             vector<struct motor_cmd> cmds(meta.state_dim);
             for (int i = 0; i < meta.state_dim; ++i) {
                 int raw = norm_to_raw(meta.calib[i], action[i], !args.no_clamp);
@@ -1125,6 +1346,7 @@ int run_robot(
                 cmds[i].kp = 0.0f;
                 cmds[i].kd = 0.0f;
             }
+            if (g_stop) break;
             motor_set_cmds(motors.data(), cmds.data(), meta.state_dim);
         }
         if (args.print_actions) {
@@ -1138,13 +1360,14 @@ int run_robot(
         if (period > dt) sleep_for(duration<double>(period - dt));
     }
 
-    if (!args.no_motors) {
+    if (control_motors) {
         vector<struct motor_cmd> idle(meta.state_dim);
         for (auto& c : idle) c.mode = MOTOR_MODE_IDLE;
         motor_set_cmds(motors.data(), idle.data(), meta.state_dim);
-        motor_free(motors.data(), meta.state_dim);
     }
     for (auto& cap : caps) if (cap.isOpened()) cap.release();
+    if (g_stop) return 130;
+    if (status) return status;
     cout << "[robot] done\n";
     return 0;
 }
@@ -1157,14 +1380,21 @@ int main(int argc, char* argv[]) {
         install_signal_handlers();
         Args args = parse_args(argc, argv);
         if (args.use_spacemit_ep) set_spacemit_ep_env_defaults();
-        RuntimeMeta meta = parse_runtime_meta(args.runtime);
+        const bool use_motors = !args.offline && !args.warmup_only && !args.no_motors;
+        RuntimeMeta meta = parse_runtime_meta(args.runtime, use_motors);
         cout << "[smolvla_evaluate] model_dir=" << args.model_dir
             << " runtime=" << args.runtime
             << " task=\"" << meta.task << "\"\n";
+        const auto load_start = steady_clock::now();
         SmolVLAPipeline pipe(args, meta);
+        if (g_stop) return 130;
+        if (args.offline) {
+            cout << "[offline] load_ms=" << elapsed_ms(load_start) << "\n";
+            return run_offline(args, meta, pipe);
+        }
+        Args cpu_args = args;
         unique_ptr<SmolVLAPipeline> cpu_shadow_pipe;
         if (args.cpu_shadow_correct) {
-            Args cpu_args = args;
             cpu_args.use_spacemit_ep = false;
             cpu_args.vision_ep = false;
             cpu_args.connector_ep = false;
@@ -1175,9 +1405,11 @@ int main(int argc, char* argv[]) {
             cpu_shadow_pipe = make_unique<SmolVLAPipeline>(cpu_args, meta);
         }
         for (int i = 0; i < args.warmup; ++i) {
+            if (g_stop) return 130;
             vector<float> images(static_cast<size_t>(pipe.camera_count()) * 3 * meta.resize_h * meta.resize_w, -1.0f);
             vector<float> state(meta.max_state_dim, 0.0f);
             auto warmup_result = pipe.run(images, state);
+            if (!actions_finite(warmup_result.actions)) throw runtime_error("non-finite warmup output");
             const double infer_ms = warmup_result.vision_ms
                 + warmup_result.connector_ms
                 + warmup_result.prefill_ms
@@ -1201,6 +1433,7 @@ int main(int argc, char* argv[]) {
             }
             if (cpu_shadow_pipe) (void)cpu_shadow_pipe->run(images, state);
         }
+        if (g_stop) return 130;
         if (args.warmup_only) return 0;
 #ifdef ACT_ROBOT_HW
         return run_robot(args, meta, pipe, cpu_shadow_pipe.get());
@@ -1209,6 +1442,7 @@ int main(int argc, char* argv[]) {
         return 2;
 #endif
     } catch (const exception& e) {
+        if (g_stop) return 130;
         cerr << "Error: " << e.what() << "\nUse --help for usage.\n";
         return 1;
     }

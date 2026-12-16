@@ -98,108 +98,133 @@ cd cpp/build
 
 ## SmolVLA pipeline
 
-### 前置文件
+### 双相机模型
+
+SO-101 双相机抓取绿方块使用 [SmolVLA FP16 K3 优化模型](https://archive.spacemit.com/spacemit-ai/model_zoo/vla/smolvla/models/onnx/so101_smolvla_pick_green_cube_2cam_100k_fp16_k3_optimized.tar.gz)。任务指令为 `Place the green cube into the box`，相机顺序为 `top`、`wrist`，每次输出 50 步六维动作。
+
+**1. 安装依赖**
+
+在 K3 上执行以下命令。推理使用系统提供的 SpacemiT ONNX Runtime，参考版本为 `2.0.8+20261215`。
 
 ```bash
-# 模型
-ls -l models/onnx/smolvla-fp16-surgeried/vision_encoder.onnx
-ls -l models/onnx/smolvla-fp16-surgeried/connector.onnx
-ls -l models/onnx/smolvla-fp16-surgeried/prefill_lm.onnx
-ls -l models/onnx/smolvla-fp16-surgeried/denoise_step.onnx
-
-# 运行时
-ls -l models/onnx/smolvla_runtime.txt
-```
-
-模型下载、导出、量化、图修复和 `smolvla_runtime.txt` 生成见 [tools/README.md](../tools/README.md#smolvla-pipeline)。
-
-### 安装依赖
-
-```bash
+cd ~/spacemit_robot/components/thirdparty/lerobot/examples/onnx_inference
 sudo apt-get update
-sudo apt-get install -y build-essential cmake pkg-config libopencv-dev
+sudo apt-get install -y curl build-essential cmake pkg-config libopencv-dev spacemit-onnxruntime python3-numpy
 ```
 
-默认使用补丁版 spacemit ort sdk，如果只使用系统 onnx runtime / spacemit ep，则额外安装系统包：
+**2. 下载并解压模型**
+
+脚本下载并校验约 578 MiB 的优化包，复用已有模型和设备标定。
 
 ```bash
-sudo apt-get install -y spacemit-onnxruntime python3-spacemit-ort
+python3 tools/prepare_smolvla_k3.py --published
 ```
 
-### 构建
+**3. 构建并离线运行**
 
-为保证速度和数值正确，fp16 推理必须链接补丁版 spacemit ort sdk：
+离线模式使用合成输入，无需连接相机和机械臂。
 
 ```bash
-cd cpp
-./build_smolvla_robot_cpp.sh EP204
+unset SPACEMIT_ORT_DIR
+cpp/build_smolvla_robot_cpp.sh SYSTEM
+cpp/run_smolvla_robot_pipeline.sh --k3-optimized --offline
 ```
 
-可选 ep：
+默认预热 1 次，计时 3 次。输出中的 `mean_ms` 表示生成一个动作块的平均耗时，`chunk=50x6` 表示动作步数和通道数。
 
-- `EP204`：使用 `SPACEMIT_ORT_DIR` 或 `~/spacemit-ort.riscv64.2.0.4_yyx`
-- `SYSTEM`：使用系统 onnx runtime / spacemit ep
+### SO-101 真机运行
 
-### benchmark
-
-测试完整推理延迟时显式打开 `--infer-every-tick`，避免 action queue 复用动作：
+使用两路 USB 相机和 SO-101 从臂。俯视相机对应 `top`，腕部相机对应 `wrist`。下例使用串口 `/dev/ttyACM0` 和视频设备 15、13，请按实际连接修改。
 
 ```bash
-cd cpp
-./run_smolvla_robot_pipeline.sh \
-  --port /dev/ttyACM0 \
-  --camera top=15 --camera wrist=13 \
-  --warmup 1 --max-iters 3 --infer-every-tick --n-action-steps 50
+cd ~/spacemit_robot/components/thirdparty/lerobot/examples/onnx_inference
+ls -l /dev/serial/by-id/
+ls -l /dev/v4l/by-id/
 ```
 
-参数说明：
-
-- `--model-dir`：SmolVLA onnx 目录，默认 `models/onnx/smolvla-fp16-surgeried`。
-- `--runtime`：运行时 metadata，默认 `models/onnx/smolvla_runtime.txt`。
-- `--port`：机械臂串口，默认 `/dev/ttyACM0`。
-- `--camera`：相机名和设备编号。
-- `--spacemit-ort-dir`：spacemit ort sdk 目录，默认 `~/spacemit-ort.riscv64.2.0.4_yyx`。
-- `--use-spacemit-ep`：脚本默认开启；如需 cpu 推理，传 `--cpu`。
-- `--n-action-steps`：每次推理后放入 action queue 的动作步数，默认读取 `smolvla_runtime.txt`。
-- `--denoise-steps`：去噪循环次数，默认 `10`；更大更慢但更接近参考采样。
-- `--seed`：denoise 初始噪声种子，默认 `0`；python / c++ 使用同一套确定性噪声生成器。
-- `--warmup`：正式计时前的合成输入 warmup 次数，默认 `0`。
-- `--infer-every-tick`：每个控制周期都完整推理，用于完整推理 benchmark；真机常规运行通常不需要。
-
-> 更多参数可运行 `./run_smolvla_robot_pipeline.sh --help` 查看。
-
-### dry-run
-
-`dry-run` 模式连接摄像头和机械臂，获取真实输入，但不会下发动作给电机。
+首次使用或更换从臂时，在安装了 LeRobot 的环境中完成标定。已有当前从臂的标定文件可直接导入。
 
 ```bash
-cd cpp
-./run_smolvla_robot_pipeline.sh \
-  --port /dev/ttyACM0 \
-  --camera top=15 --camera wrist=13 \
-  --dry-run --max-iters 1 --n-action-steps 50 --print-actions
+lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=my_awesome_follower_arm
 ```
 
-3cam 模型使用对应的模型目录、runtime metadata 和相机映射：
+将本机标定写入示例模型的 `runtime.txt`。工具保留已有标定，若已有不同标定，请为新设备使用独立的模型目录。
 
 ```bash
-cd cpp
-./run_smolvla_robot_pipeline.sh \
+calib=~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_awesome_follower_arm.json
+python3 tools/prepare_smolvla_k3.py --published --calibration "$calib"
+```
+
+先读取真实图像和关节状态，计算动作但不发送推理目标。
+
+```bash
+cpp/run_smolvla_robot_pipeline.sh --k3-optimized --dry-run --max-iters 1 \
+  --port /dev/ttyACM0 --camera top=15 --camera wrist=13
+```
+
+**以下命令会驱动机械臂。** 确认标定与相机顺序正确、动作范围符合当前场景、工作区无人且现场可随时停止后执行。
+
+```bash
+cpp/run_smolvla_robot_pipeline.sh --k3-optimized \
+  --port /dev/ttyACM0 --camera top=15 --camera wrist=13 --n-action-steps 25
+```
+
+`--denoise-steps` 默认 10，决定每个动作块的去噪次数。`--n-action-steps` 决定每次推理后执行多少步动作，再重新采集图像和关节状态。
+
+### 录像回放
+
+在 PC 的 SDK 根目录执行，使用 Python 3.10 或更高版本和 LeRobot v3 数据集。以下示例从 `annyi/record-green-cube` 的第 24 至 39 号片段各取一帧，导出双路图像和同步关节状态。按提示输入 K3 的 SSH 登录地址。
+
+```bash
+cd components/thirdparty/lerobot/examples/onnx_inference
+python3 -m venv ~/.smolvla-k3
+source ~/.smolvla-k3/bin/activate
+python -m pip install numpy av pyarrow opencv-python-headless
+python tools/export_smolvla_replay.py \
+  --dataset ~/.cache/huggingface/lerobot/annyi/record-green-cube \
+  --runtime tools/smolvla_native/so101_green_cube.txt \
+  --start-episode 24 --count 16 --output models/replay.bin
+printf 'K3 SSH (user@host): '
+read -r K3
+target=spacemit_robot/components/thirdparty/lerobot/examples/onnx_inference
+scp models/replay.bin "${K3}:$target/models/"
+```
+
+在 K3 上回放。每次使用一组新的双路图像和对应状态，`--replay` 自动进入离线模式。
+
+```bash
+cd ~/spacemit_robot/components/thirdparty/lerobot/examples/onnx_inference
+cpp/run_smolvla_robot_pipeline.sh --k3-optimized --replay models/replay.bin --seed 42
+```
+
+可加 `--dump-actions` 输出完整动作。如需对比 5 步去噪，可加 `--denoise-steps 5 --velocity-correction`。速度修正仅用于离线 2、3、5 步推理。
+
+### 运行参数
+
+| 参数                          | 用途                                                     |
+| ----------------------------- | -------------------------------------------------------- |
+| `--k3-optimized`              | 选择双图优化模型及其 `runtime.txt`，需使用 `SYSTEM` 构建 |
+| `--offline`                   | 使用合成输入，不打开相机或串口                           |
+| `--replay FILE`               | 从文件读取预处理后的图像与状态，不访问硬件               |
+| `--warmup N`、`--max-iters N` | 预热次数和正式迭代上限                                   |
+| `--dry-run`                   | 读取相机和机械臂状态，不发送推理目标                     |
+| `--no-motors`                 | 不连接串口，使用归一化后的零状态                         |
+| `--debug-numerics`            | 输出各阶段的数值范围和非有限值计数                       |
+| `--infer-every-tick`          | 每轮重新推理，不复用待执行的动作序列                     |
+
+### 其他模型
+
+使用自定义优化模型时，传入 `--k3-optimized --model-dir models/onnx/smolvla-k3-custom`，运行参数从模型目录读取。使用原有 FP16 图修复版或三相机模型时，省略 `--k3-optimized` 并指定对应文件。
+
+```bash
+cpp/run_smolvla_robot_pipeline.sh --offline \
+  --model-dir models/onnx/smolvla-fp16-surgeried \
+  --runtime models/onnx/smolvla_runtime.txt
+
+cpp/run_smolvla_robot_pipeline.sh --dry-run --max-iters 1 \
   --model-dir models/onnx/smolvla-3cam-fp16-surgeried \
   --runtime models/onnx/smolvla_runtime_3cam.txt \
-  --port /dev/ttyACM0 \
-  --camera camera1=3 --camera camera2=1 --camera camera3=5 \
-  --dry-run --max-iters 1 --print-actions
+  --port /dev/ttyACM0 --camera camera1=3 --camera camera2=1 --camera camera3=5
 ```
 
-### 真机运行
-
-```bash
-cd cpp
-./run_smolvla_robot_pipeline.sh \
-  --port /dev/ttyACM0 \
-  --camera top=15 --camera wrist=13 \
-  --n-action-steps 25 --print-actions
-```
-
-`--n-action-steps` 会影响 action queue 的刷新频率。推荐从 `25` 开始测试；如果动作过于频繁地重新规划，可适当增大该值，如果需要更快响应环境变化，可适当减小该值。不同任务、相机视角和训练数据分布下，最佳值可能不同。
+旧版 `EP204` 构建入口继续支持原模型。无参数构建沿用 `EP204`，使用系统运行库时请显式指定 `SYSTEM`。

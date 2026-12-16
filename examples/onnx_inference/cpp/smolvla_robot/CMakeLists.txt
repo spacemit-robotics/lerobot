@@ -13,43 +13,34 @@ set(SPACEMIT_EP "EP204" CACHE STRING "EP backend: SYSTEM | EP204")
 set_property(CACHE SPACEMIT_EP PROPERTY STRINGS SYSTEM EP204)
 set(SPACEMIT_ORT_DIR "" CACHE PATH "Override ONNX Runtime / SpaceMIT EP SDK root")
 
-set(_ORT_HINT_DIRS "")
-set(_ORT_FIND_MODE)
-if(SPACEMIT_ORT_DIR)
-  list(APPEND _ORT_HINT_DIRS "${SPACEMIT_ORT_DIR}")
-  list(APPEND _ORT_FIND_MODE NO_DEFAULT_PATH)
-elseif(SPACEMIT_EP STREQUAL "EP204")
-  list(APPEND _ORT_HINT_DIRS "$ENV{HOME}/spacemit-ort.riscv64.2.0.4_yyx")
-  list(APPEND _ORT_FIND_MODE NO_DEFAULT_PATH)
-elseif(SPACEMIT_EP STREQUAL "SYSTEM")
-  message(STATUS "Using system ONNX Runtime")
-else()
+if(NOT SPACEMIT_EP MATCHES "^(SYSTEM|EP204)$")
   message(FATAL_ERROR "Unknown SPACEMIT_EP=${SPACEMIT_EP}")
 endif()
 
+if(SPACEMIT_ORT_DIR)
+  set(_ort_root "${SPACEMIT_ORT_DIR}")
+elseif(SPACEMIT_EP STREQUAL "EP204")
+  set(_ort_root "$ENV{HOME}/spacemit-ort.riscv64.2.0.4_yyx")
+else()
+  set(_ort_root "/usr")
+endif()
+
+# The same build directory can be reconfigured for a different ORT package.
+foreach(entry IN ITEMS ONNXRUNTIME_INCLUDE_DIR SPACEMIT_EP_INCLUDE_DIR ONNXRUNTIME_LIB SPACEMIT_EP_LIB)
+  unset(${entry} CACHE)
+endforeach()
+
 find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
-  HINTS ${_ORT_HINT_DIRS}
-  PATH_SUFFIXES include include/onnxruntime
-  PATHS /usr/local/include/onnxruntime /usr/local/include /usr/include/onnxruntime /usr/include
-  ${_ORT_FIND_MODE})
+  PATHS "${_ort_root}" PATH_SUFFIXES include include/onnxruntime NO_DEFAULT_PATH)
 
 find_path(SPACEMIT_EP_INCLUDE_DIR spacemit_ort_env.h
-  HINTS ${_ORT_HINT_DIRS}
-  PATH_SUFFIXES include include/onnxruntime
-  PATHS /usr/local/include/onnxruntime /usr/local/include /usr/include/onnxruntime /usr/include
-  ${_ORT_FIND_MODE})
+  PATHS "${_ort_root}" PATH_SUFFIXES include include/onnxruntime NO_DEFAULT_PATH)
 
 find_library(ONNXRUNTIME_LIB onnxruntime
-  HINTS ${_ORT_HINT_DIRS}
-  PATH_SUFFIXES lib lib64
-  PATHS /usr/local/lib /usr/lib/riscv64-linux-gnu /usr/lib /lib/riscv64-linux-gnu /lib
-  ${_ORT_FIND_MODE})
+  PATHS "${_ort_root}" PATH_SUFFIXES lib lib64 lib/${CMAKE_LIBRARY_ARCHITECTURE} NO_DEFAULT_PATH)
 
 find_library(SPACEMIT_EP_LIB spacemit_ep
-  HINTS ${_ORT_HINT_DIRS}
-  PATH_SUFFIXES lib lib64
-  PATHS /usr/local/lib /usr/lib/riscv64-linux-gnu /usr/lib /lib/riscv64-linux-gnu /lib
-  ${_ORT_FIND_MODE})
+  PATHS "${_ort_root}" PATH_SUFFIXES lib lib64 lib/${CMAKE_LIBRARY_ARCHITECTURE} NO_DEFAULT_PATH)
 
 if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT SPACEMIT_EP_INCLUDE_DIR OR NOT ONNXRUNTIME_LIB OR NOT SPACEMIT_EP_LIB)
   message(FATAL_ERROR

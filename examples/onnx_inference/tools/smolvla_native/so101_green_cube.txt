@@ -1,0 +1,20 @@
+# SmolVLA runtime metadata for SO-101 C++ runner (generated)
+task Place the green cube into the box
+image_keys observation.images.top observation.images.wrist
+resize_hw 512 512
+tokenizer_max_length 48
+state_dim 6
+action_dim 6
+max_state_dim 32
+max_action_dim 32
+chunk_size 50
+n_action_steps 50
+empty_cameras 0
+motor_order shoulder_pan shoulder_lift elbow_flex wrist_flex wrist_roll gripper
+state_mean 7.7405338 -1.2670318 5.2181778 59.944538 -6.2708788 14.761879
+state_std 14.784394 70.65094 66.620628 12.833266 5.9363642 17.626352
+action_mean 7.8314891 -2.6014071 3.8258841 59.61211 -6.3980894 13.030761
+action_std 14.920403 69.74659 67.439537 13.095437 5.9103389 17.770237
+lang_tokens 21781 260 2654 20636 618 260 3985 198 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
+lang_masks 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+# (no calibration provided; C++ direct motor control needs it)

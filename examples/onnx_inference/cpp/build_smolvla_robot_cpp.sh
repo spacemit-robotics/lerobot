@@ -34,14 +34,17 @@ case "$EP" in
     ;;
 esac
 
-CMAKE_ARGS=(-DSPACEMIT_EP="$EP")
-if [[ -n "${SPACEMIT_ORT_DIR:-}" ]]; then
-  CMAKE_ARGS+=("-DSPACEMIT_ORT_DIR=$SPACEMIT_ORT_DIR")
+# Do not accidentally pick up a legacy SDK exported for an earlier EP204 build.
+ort_dir="${SPACEMIT_ORT_DIR:-}"
+if [[ "$EP" == SYSTEM && "$ort_dir" == *spacemit-ort.riscv64.2.0.4_yyx* ]]; then
+  ort_dir=""
 fi
 
+# Also clear a previous SDK override when switching back to the system package.
 cmake -S "$ROOT_DIR/cpp/smolvla_robot" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
-  "${CMAKE_ARGS[@]}"
+  -DSPACEMIT_EP:STRING="$EP" \
+  -DSPACEMIT_ORT_DIR:PATH="$ort_dir"
 cmake --build "$BUILD_DIR" --target smolvla_robot_pipeline -j2
 
 echo

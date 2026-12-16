@@ -7,83 +7,20 @@ artifact_dir="${SROBOTIS_TEST_ARTIFACT_DIR:-${SROBOTIS_OUTPUT_ROOT:-$PWD/output}
 log_dir="$artifact_dir/logs"
 log_file="$log_dir/smolvla_k3_performance.log"
 summary_file="$log_dir/smolvla_k3_performance_summary.txt"
-download_dir="${SMOLVLA_MODEL_CACHE:-/tmp/smolvla_models}"
-
-smolvla_base_url="https://archive.spacemit.com/spacemit-ai/model_zoo/vla/smolvla"
-pytorch_archive="$download_dir/so101_smolvla_pick_green_cube_2cam.tar.gz"
-fp32_archive="$download_dir/so101_smolvla_pick_green_cube_2cam_100k_fp32.tar.gz"
-fp16_archive="$download_dir/so101_smolvla_pick_green_cube_2cam_100k_fp16_surgeried.tar.gz"
-ort_archive="$download_dir/spacemit-ort.riscv64.2.0.4_yyx.tar.gz"
-ort_dir="${SPACEMIT_ORT_DIR:-$HOME/spacemit-ort.riscv64.2.0.4_yyx}"
-calibration="${SMOLVLA_CALIBRATION:-$HOME/.cache/huggingface/lerobot/calibration/robots/so_follower/my_awesome_follower_arm.json}"
-task="${SMOLVLA_TASK:-Place the green cube into the box}"
 iters="${SMOLVLA_PERF_ITERS:-3}"
 warmup="${SMOLVLA_PERF_WARMUP:-1}"
 max_avg_ms="${SMOLVLA_PERF_MAX_AVG_MS:-1600}"
+case "${1:-}" in
+    --k3-optimized|"") ;;
+    *) echo "usage: $0 [--k3-optimized]" >&2; exit 2 ;;
+esac
 
-mkdir -p "$log_dir" "$download_dir"
-
-download_if_missing() {
-    local url="$1"
-    local out="$2"
-    if [[ -s "$out" ]]; then
-        echo "[info] reuse archive: $out"
-        return
-    fi
-    echo "[info] download: $url"
-    curl -fL --retry 3 --continue-at - "$url" -o "$out"
-}
-
-ensure_models() {
-    cd "$module_root"
-    mkdir -p models/pytorch models/onnx
-
-    download_if_missing \
-        "$smolvla_base_url/models/pytorch/so101_smolvla_pick_green_cube_2cam.tar.gz" \
-        "$pytorch_archive"
-    download_if_missing \
-        "$smolvla_base_url/models/onnx/so101_smolvla_pick_green_cube_2cam_100k_fp32.tar.gz" \
-        "$fp32_archive"
-    download_if_missing \
-        "$smolvla_base_url/models/onnx/so101_smolvla_pick_green_cube_2cam_100k_fp16_surgeried.tar.gz" \
-        "$fp16_archive"
-    download_if_missing \
-        "$smolvla_base_url/spacemit-ort-sdk/spacemit-ort.riscv64.2.0.4_yyx.tar.gz" \
-        "$ort_archive"
-
-    [[ -d models/pytorch/so101_smolvla_pick_green_cube_2cam ]] || \
-        tar -xzf "$pytorch_archive" -C models/pytorch
-    [[ -d models/onnx/so101_smolvla_pick_green_cube_2cam_100k_fp32 ]] || \
-        tar -xzf "$fp32_archive" -C models/onnx
-    [[ -d models/onnx/so101_smolvla_pick_green_cube_2cam_100k_fp16_surgeried ]] || \
-        tar -xzf "$fp16_archive" -C models/onnx
-    [[ -d "$ort_dir" ]] || tar -xzf "$ort_archive" -C "$HOME"
-
-    ln -sfn so101_smolvla_pick_green_cube_2cam_100k_fp32 models/onnx/smolvla-fp32
-    ln -sfn so101_smolvla_pick_green_cube_2cam_100k_fp16_surgeried models/onnx/smolvla-fp16-surgeried
-    mkdir -p models/pytorch/smolvla/checkpoints/100000
-    ln -sfn ../../../so101_smolvla_pick_green_cube_2cam/checkpoints/100000/pretrained_model \
-        models/pytorch/smolvla/checkpoints/100000/pretrained_model
-}
-
-ensure_runtime() {
-    cd "$module_root"
-    if [[ -s models/onnx/smolvla_runtime.txt ]]; then
-        echo "[info] reuse runtime metadata: models/onnx/smolvla_runtime.txt"
-        return
-    fi
-    if [[ ! -f "$calibration" ]]; then
-        echo "[error] missing calibration file: $calibration"
-        echo "[error] set SMOLVLA_CALIBRATION or run lerobot-calibrate first"
-        exit 1
-    fi
-    python3 tools/export_smolvla_runtime.py \
-        --checkpoint models/pytorch/smolvla/checkpoints/100000/pretrained_model \
-        --output models/onnx/smolvla_runtime.txt \
-        --task "$task" \
-        --num-cameras 2 \
-        --calibration "$calibration"
-}
+mkdir -p "$log_dir"
+export SMOLVLA_MODEL_CACHE="${SMOLVLA_MODEL_CACHE:-/tmp/smolvla_models}"
+# Benchmark the verified archive, independent of the operator's model and calibration.
+work_dir="$(mktemp -d)"
+trap 'rm -rf -- "$work_dir"' EXIT
+model_dir="$work_dir/smolvla-k3"
 
 parse_average() {
     python3 - "$log_file" "$summary_file" "$max_avg_ms" "$warmup" <<'PY'
@@ -131,22 +68,16 @@ run_benchmark() {
     echo "[info] SMOLVLA_PERF_ITERS=$iters"
     echo "[info] SMOLVLA_PERF_WARMUP=$warmup"
     echo "[info] SMOLVLA_PERF_MAX_AVG_MS=$max_avg_ms"
-    echo "[info] SPACEMIT_ORT_DIR=$ort_dir"
     echo "[info] benchmark_mode=synthetic-inputs"
 
-    ensure_models
-    ensure_runtime
-
-    cd "$module_root/cpp"
-    ./build_smolvla_robot_cpp.sh EP204
-
-    local total_iters=$((warmup + iters))
-    DRY_RUN=1 \
-    SPACEMIT_ORT_DIR="$ort_dir" \
-    WARMUP="$total_iters" \
-    ./run_smolvla_robot_pipeline.sh \
-        --warmup-only \
-        --n-action-steps 50
+    cd "$module_root"
+    unset SPACEMIT_ORT_DIR PER_CAMERA_VISION per_camera_vision EP_AFFINITY
+    python3 tools/prepare_smolvla_k3.py --published --output-dir "$model_dir"
+    cpp/build_smolvla_robot_cpp.sh SYSTEM
+    cpp/run_smolvla_robot_pipeline.sh --k3-optimized --offline \
+        --model-dir "$model_dir" --runtime "$model_dir/runtime.txt" \
+        --ep-threads 8 --denoise-steps 10 \
+        --warmup "$warmup" --max-iters "$iters"
 }
 
 run_benchmark 2>&1 | tee "$log_file"

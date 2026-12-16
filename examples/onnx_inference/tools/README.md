@@ -208,16 +208,11 @@ curl -L \
 curl -L \
   https://archive.spacemit.com/spacemit-ai/model_zoo/vla/smolvla/models/onnx/so101_smolvla_pick_green_cube_2cam_100k_fp32.tar.gz \
   -o /tmp/smolvla_models/so101_smolvla_pick_green_cube_2cam_100k_fp32.tar.gz
-curl -L \
-  https://archive.spacemit.com/spacemit-ai/model_zoo/vla/smolvla/models/onnx/so101_smolvla_pick_green_cube_2cam_100k_fp16_surgeried.tar.gz \
-  -o /tmp/smolvla_models/so101_smolvla_pick_green_cube_2cam_100k_fp16_surgeried.tar.gz
 
 tar -xzf /tmp/smolvla_models/so101_smolvla_pick_green_cube_2cam.tar.gz -C models/pytorch
 tar -xzf /tmp/smolvla_models/so101_smolvla_pick_green_cube_2cam_100k_fp32.tar.gz -C models/onnx
-tar -xzf /tmp/smolvla_models/so101_smolvla_pick_green_cube_2cam_100k_fp16_surgeried.tar.gz -C models/onnx
 
 ln -sfn so101_smolvla_pick_green_cube_2cam_100k_fp32 models/onnx/smolvla-fp32
-ln -sfn so101_smolvla_pick_green_cube_2cam_100k_fp16_surgeried models/onnx/smolvla-fp16-surgeried
 mkdir -p models/pytorch/smolvla/checkpoints/100000
 ln -sfn ../../../so101_smolvla_pick_green_cube_2cam/checkpoints/100000/pretrained_model \
   models/pytorch/smolvla/checkpoints/100000/pretrained_model
@@ -225,20 +220,37 @@ ln -sfn ../../../so101_smolvla_pick_green_cube_2cam/checkpoints/100000/pretraine
 
 <a id="smolvla-ort-sdk"></a>
 
-### spacemit ort sdk 下载
+### K3 双相机优化
 
-只做 pc 侧 onnx 导出时可以跳过本节。在 k3 上跑 spacemit ep 或 c++ 真机 pipeline 时，需要下载并解压补丁版 spacemit ort sdk：
+**下载 K3 优化模型**
+
+在 K3 的示例目录执行。脚本下载并校验 [FP16 K3 优化包](https://archive.spacemit.com/spacemit-ai/model_zoo/vla/smolvla/models/onnx/so101_smolvla_pick_green_cube_2cam_100k_fp16_k3_optimized.tar.gz)，保留已有模型和设备标定。
 
 ```bash
-mkdir -p /tmp/smolvla_models
-
-curl -L \
-  https://archive.spacemit.com/spacemit-ai/model_zoo/vla/smolvla/spacemit-ort-sdk/spacemit-ort.riscv64.2.0.4_yyx.tar.gz \
-  -o /tmp/smolvla_models/spacemit-ort.riscv64.2.0.4_yyx.tar.gz
-
-tar -xzf /tmp/smolvla_models/spacemit-ort.riscv64.2.0.4_yyx.tar.gz -C ~
-export SPACEMIT_ORT_DIR=~/spacemit-ort.riscv64.2.0.4_yyx
+python3 tools/prepare_smolvla_k3.py --published
 ```
+
+**从 FP32 生成 K3 优化模型（可选）**
+
+在 PC 上安装转换依赖。默认下载双相机绿方块任务的 FP32 原包，依次执行 FP16 转换、图修复和 K3 优化。
+
+```bash
+python -m pip install -r requirements-smolvla-pc.txt
+python tools/prepare_smolvla_k3.py
+```
+
+可用 `--archive` 指定本地 FP32 压缩包。已有优化模型时，用 `--output-dir` 指定新目录。
+
+已有 FP32 模型目录和配套的 `smolvla_runtime.txt` 时可直接转换。当前优化支持两路 512 × 512 图像、六维状态、50 步六维动作，指令序列共 48 个位置，前 8 个为有效 token。
+
+```bash
+python tools/optimize_smolvla_k3.py \
+  --model-dir models/onnx/smolvla-fp32 \
+  --runtime models/onnx/smolvla_runtime.txt \
+  --output-dir models/onnx/smolvla-k3-custom
+```
+
+工具合并两路图像推理，移除指令末尾的填充，预计算注意力掩码、位置编码和前缀投影，使用 FP16 键值缓存。四个子图与 `runtime.txt` 必须配套部署。输出保留原有归一化参数和标定数据。
 
 <a id="smolvla-export-fp32"></a>
 
@@ -246,7 +258,7 @@ export SPACEMIT_ORT_DIR=~/spacemit-ort.riscv64.2.0.4_yyx
 
 SmolVLA 导出为 4 个子图，部署时按顺序串起来：
 
-- `vision_encoder`：每路相机图像各跑一次，得到视觉特征。
+- `vision_encoder` 提取视觉特征，K3 优化版将两路图像合批处理。
 - `connector`：把视觉特征转成 image token，多路相机 token 按顺序拼接。
 - `prefill_lm`：把 image token、任务文本和当前机械臂 state 编成 KV cache。
 - `denoise_step`：复用 KV cache 做多步 denoise，得到 action chunk。
@@ -309,28 +321,21 @@ python tools/surgery_smolvla_fp16.py \
 
 ### 数值对比
 
-PC CPU 对比 FP32 与 FP16 图修复版：
+在 PC 上对比 FP32 与 K3 优化版。
 
 ```bash
 python tools/compare_smolvla_onnx.py \
   --fp32-dir models/onnx/smolvla-fp32 \
-  --fp16-dir models/onnx/smolvla-fp16-surgeried \
+  --fp16-dir models/onnx/smolvla-k3 \
   --cpu \
   --num-cameras 2 \
   --denoise-steps 10
 ```
 
-K3 上验证 FP16 图修复版 SpaceMIT EP 数值：
+K3 优化版使用 C++ 离线入口，可通过 `--debug-numerics` 查看各阶段非有限值计数。
 
 ```bash
-python tools/compare_smolvla_onnx.py \
-  --fp32-dir models/onnx/smolvla-fp32 \
-  --fp16-dir models/onnx/smolvla-fp16-surgeried \
-  --use-spacemit-ep \
-  --spacemit-ort-dir ~/spacemit-ort.riscv64.2.0.4_yyx \
-  --ep-threads 8 --ep-affinity "8;9;10;11;12;13;14;15" \
-  --num-cameras 2 \
-  --denoise-steps 10
+cpp/run_smolvla_robot_pipeline.sh --k3-optimized --offline --debug-numerics --max-iters 1
 ```
 
 <a id="smolvla-runtime-metadata"></a>

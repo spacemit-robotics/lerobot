@@ -18,16 +18,11 @@ from pathlib import Path
 
 import numpy as np
 
-MOTOR_ORDER = [
-    "shoulder_pan",
-    "shoulder_lift",
-    "elbow_flex",
-    "wrist_flex",
-    "wrist_roll",
-    "gripper",
-]
-NORM_MODE = dict.fromkeys(MOTOR_ORDER, "DEGREES")
-NORM_MODE["gripper"] = "RANGE_0_100"
+if __package__:
+    from .smolvla_calibration import MOTOR_ORDER, NORM_MODE
+else:
+    from smolvla_calibration import MOTOR_ORDER, NORM_MODE
+
 DEFAULT_TASK = "Place the green cube into the box"
 DEFAULT_TOKENIZER = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
 
