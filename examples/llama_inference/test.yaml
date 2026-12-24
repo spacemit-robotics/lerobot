@@ -1,0 +1,20 @@
+# Copyright 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+module: components/thirdparty/lerobot/examples/llama_inference
+
+tests:
+  - name: llama-inference-static-functional
+    description: Check scripts, archive installation, legacy bundles and replay conversion without hardware.
+    category: functional
+    scopes: [pr]
+    timeout_s: 300
+    workdir: sdk
+    requires:
+      commands: [bash, python3, tar, sha256sum]
+    python_env:
+      python: python3
+      install:
+        - numpy>=2.0
+    command: |
+      bash components/thirdparty/lerobot/examples/llama_inference/test/test_static_functional.sh
